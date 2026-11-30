@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write # allows npm provenance, ties the published package back to this exact commit/workflow
+      id-token: write # npm trusted publishing (OIDC) + provenance; no NPM_TOKEN needed
     steps:
       - uses: actions/checkout@v4
 
@@ -57,5 +57,3 @@ jobs:
 
       - if: steps.check.outputs.exists == 'false'
         run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
