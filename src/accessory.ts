@@ -747,7 +747,8 @@ export class MgSaicAccessory {
    */
   async setHeatTemperature(temp: number): Promise<void> {
     this._heatTargetTemp = temp;
-    if (this.readHeatActive()) {
+    // Not if it's on its way off: this would queue behind the stop and turn it back on.
+    if (this.readHeatActive() && this.shownOn('heat', true)) {
       this.log.info(`Adjusting cabin heat target to ${temp} °C...`);
       try {
         const idx = 3 + Math.round(temp - 17);
@@ -766,7 +767,8 @@ export class MgSaicAccessory {
    */
   async setCoolTemperature(temp: number): Promise<void> {
     this._coolTargetTemp = temp;
-    if (this.readCoolActive()) {
+    // Not if it's on its way off: this would queue behind the stop and turn it back on.
+    if (this.readCoolActive() && this.shownOn('cool', true)) {
       this.log.info(`Adjusting cabin cool target to ${temp} °C...`);
       try {
         const idx = 3 + Math.round(temp - 17);

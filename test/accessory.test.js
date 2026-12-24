@@ -886,6 +886,19 @@ describe('sendControl', () => {
     expect(client.controlHeatedSeats).toHaveBeenLastCalledWith('TESTVIN123', { leftLevel: 3, rightLevel: 3 });
   });
 
+  it('does not restart the heat if the slider moves while it is being turned off', async () => {
+    const { acc, client } = setup();
+    acc._lastStatus = { basicVehicleStatus: { remoteClimateStatus: 2 } };
+    const car = deferred();
+    client.stopClimate.mockReturnValue(car.promise);
+    const stopping = acc.sendControl('heat', false, () => acc.setHeatActive(false));
+    await acc.sendControl('heatTemp', 25, () => acc.setHeatTemperature(25));
+    car.resolve({});
+    await stopping;
+    expect(client.startClimate).not.toHaveBeenCalled();
+    expect(acc.readHeatActive()).toBe(false);
+  });
+
   it('sends the new temperature if the slider moved while the heat was starting', async () => {
     const { acc, client } = setup();
     const car = deferred();
