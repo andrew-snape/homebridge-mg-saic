@@ -322,7 +322,7 @@ Every window is named in a single request, whichever ones are marked "requested"
 
 Param 8 = sunroof, 9 = driver's window, both unambiguous per the reference client and this project's own status field names. Params 10, 11, 12 were this project's best guess at passenger/rear-left/rear-right, inferred from field declaration order, but were never confirmed since the base command doesn't work.
 
-**Tried against a real MG4 (software version SWi165 - R11, Australia) and confirmed not to work.** The request is byte-identical to the reference client's, but every attempt got `code: 8` back, `"Request failed. Please check the vehicle status and try again.(255)"`, whether the car was locked, unlocked with the driver's door held open, or freshly started (all three tried). Other `/vehicle/control` commands (lock, seat heat, rear defrost) succeed fine in the same session, so this looks like either a genuine restriction on this vehicle/software version for remote window movement, or a precondition this project hasn't found. `controlWindow`/`WINDOW_ID` are still in `src/saic-client.js` for reference but nothing in the HomeKit accessory calls them. If you get this working on a different car or firmware version, an issue or PR would be very welcome.
+**Tried against a real MG4 (software version SWi165 - R11, Australia) and confirmed not to work.** The request is byte-identical to the reference client's, but every attempt got `code: 8` back, `"Request failed. Please check the vehicle status and try again.(255)"`, whether the car was locked, unlocked with the driver's door held open, or freshly started (all three tried). Other `/vehicle/control` commands (lock, seat heat, rear defrost) succeed fine in the same session, so this looks like either a genuine restriction on this vehicle/software version for remote window movement, or a precondition this project hasn't found. `controlWindow`/`WINDOW_ID` are still in `src/saic-client.ts` for reference but nothing in the HomeKit accessory calls them. If you get this working on a different car or firmware version, an issue or PR would be very welcome.
 
 ## Rate limiting
 
@@ -353,7 +353,7 @@ Field names as returned by the API, decoded meaning based on a live capture:
 | Field | Decoded meaning |
 | --- | --- |
 | `bmsPackSOCDsp` | Tenths of a percent state of charge |
-| `bmsChrgSts` | `0` = not charging, non-zero = charging |
+| `bmsChrgSts` | `1` (AC), `3`, `10` (DC), `12` = charging. Not charging: `0` unplugged, `2` finished, `4` fault, `5` connecting, `7` plugged in, `8` stopped, `9` scheduled, `11`/`13`/`14` vehicle-to-load. Codes from `mg-saic-ha`; only `0` and charging itself have been seen by this project |
 | `ccuOnbdChrgrPlugOn` | `0` = not plugged in, `1` = plugged in |
 | `imcuVehElecRng` | Estimated remaining range, km |
 | `fuelRangeElec` | Same range figure, tenths of a km |

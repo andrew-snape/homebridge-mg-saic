@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented here. This project doesn't yet follow strict semantic versioning guarantees while it's pre-1.0, breaking config changes are called out explicitly below when they happen.
 
+## Unreleased
+
+- **Fixed: the plugin could stay dead after a power cut.** If the internet wasn't up when Homebridge started and no `vin` was configured, it gave up until the next restart. It now tries again after 1 minute, then 5, then at the poll interval. If SAIC itself refuses the login, it waits the full poll interval.
+- **Fixed: the lock tile could stick on "Locking..." or "Unlocking..."** after using the key or the iSmart app. The target state is now updated along with the current state.
+- **Fixed: "charging" was shown for any non-zero status**, including finished, scheduled, faulty and merely plugged in. Only codes 1, 3, 10 and 12 count now.
+- **Fixed: battery level.** It no longer reads 0% (with a low-battery warning) before the first reading, and it's read again when the odometer shows the car has been driven, rather than up to four polls later.
+- **Fixed: false "No Response" in the Home app.** HomeKit stops waiting after about 9 seconds, but the car often takes longer. The plugin now answers within 2.5 seconds, finishes in the background, and puts the tile back if the car refuses. Because of this, a slow failure shows as the tile switching back and a line in the log, not as an error on the tap.
+- Refreshes no longer undo a tap that's still on its way to the car, and tapping both seat heaters quickly no longer turns the first one off.
+- The hand-kept JavaScript copies in `src/` are gone, so the tests now run against the TypeScript that gets published.
+
 ## 0.9.11
 
 - Updated all dependencies to their latest versions. No change to how the plugin behaves.

@@ -4,12 +4,13 @@ Three stages, each safer than the next. Don't skip straight to installing on you
 
 ## 1. The API client stand-alone, no Homebridge needed
 
-`src/saic-client.js` has the crypto, login, event-ID polling and status/charging/control calls, and can be exercised directly without any Homebridge instance at all:
+`src/saic-client.ts` has the crypto, login, event-ID polling and status/charging/control calls, and can be exercised directly without any Homebridge instance at all:
 
 ```bash
 cd /path/to/homebridge-mg-saic
+npm install && npm run build
 node -e "
-import('./src/saic-client.js').then(async ({ SaicClient }) => {
+import('./dist/saic-client.js').then(async ({ SaicClient }) => {
   const client = new SaicClient('Australia', { log: console });
   await client.login(process.env.MG_USER, process.env.MG_PASS);
   const list = await client.vehicleList();
@@ -133,13 +134,13 @@ Both are off by default (`enableHeatedSeats`, `enableRearDefrost` in config). Bo
 
 Since 0.5.1, `/vehicle/control` commands (lock, seat heat, defrost) are queued and sent one at a time rather than in parallel, so tapping several switches close together no longer makes them time out fighting each other. Still, for the actual hardware confirmation below, trigger **one switch, wait for it to fully settle (success or the "command failed" log line), then the next** — that isolates whether a specific command works from whether it was just queued behind another one.
 
-If a command times out and you want to see why, turn on debug logging (Homebridge UI: Settings → this plugin's bridge → toggle Debug, or run the bridge with `-D`) and reproduce it. `src/saic-client.js` logs `code=... event-id=... data=...` per HTTP attempt at debug level, plus `failureType=...` when the car's own response includes one, which tells you whether the car rejected the command outright versus the request just never getting a response.
+If a command times out and you want to see why, turn on debug logging (Homebridge UI: Settings → this plugin's bridge → toggle Debug, or run the bridge with `-D`) and reproduce it. `src/saic-client.ts` logs `code=... event-id=... data=...` per HTTP attempt at debug level, plus `failureType=...` when the car's own response includes one, which tells you whether the car rejected the command outright versus the request just never getting a response.
 
 A real Homebridge log against a live MG4 showed both of these commands rejected outright (`code: 8`) whenever the car was unlocked or the ignition was on - `"Vehicle not locked. Please lock it and try again."` and `"Vehicle is powered on. Please turn it off and try again."` respectively, identically on every retry for the full 60s window rather than ever succeeding. **Lock the car and make sure the ignition is off before testing either switch**, or you'll just get a "command failed" log line (since 0.9.1 that happens almost immediately; before that it took a full minute). This is very likely a real precondition the car itself enforces for these remote commands, not a plugin bug, and probably applies to pre-conditioning too even though that hasn't been confirmed yet.
 
 ### Heated seats
 
-Turn on **one side only** first. Physically check which seat actually warms up, don't assume the "Left seat heat" switch controls the seat on the left, the mapping between the API's param IDs and physical seats is inferred from field names, not confirmed (see `docs/API.md`). If it's backwards, that's a one-line fix in `src/accessory.js` (swap which field each switch reads/writes), not a deep bug.
+Turn on **one side only** first. Physically check which seat actually warms up, don't assume the "Left seat heat" switch controls the seat on the left, the mapping between the API's param IDs and physical seats is inferred from field names, not confirmed (see `docs/API.md`). If it's backwards, that's a one-line fix in `src/accessory.ts` (swap which field each switch reads/writes), not a deep bug.
 
 Then turn on the other side while the first is still on, and confirm the first side **stays on** rather than turning off, both seats are set together in a single API request, and the plugin is supposed to remember the other side's state rather than clobbering it.
 
@@ -212,7 +213,7 @@ As with the other control commands, lock the car and turn the ignition off first
 
 ### Windows — already tried, don't bother
 
-Window open/close was tested against a real MG4 (software version SWi165 - R11, Australia) and confirmed **not to work**, across several attempts: locked, unlocked with the driver's door held open, and freshly started. Every attempt got `code 8` back from the car, `"Request failed. Please check the vehicle status and try again."`, while lock, seat heat, and rear defrost all succeeded fine in the same sessions. There's no switch or config option for this, it's not exposed. The low-level request is still in `src/saic-client.js` (`controlWindow`/`WINDOW_ID`) in case a firmware update or a different vehicle behaves differently; if you try it and it works for you, an issue or PR is very welcome.
+Window open/close was tested against a real MG4 (software version SWi165 - R11, Australia) and confirmed **not to work**, across several attempts: locked, unlocked with the driver's door held open, and freshly started. Every attempt got `code 8` back from the car, `"Request failed. Please check the vehicle status and try again."`, while lock, seat heat, and rear defrost all succeeded fine in the same sessions. There's no switch or config option for this, it's not exposed. The low-level request is still in `src/saic-client.ts` (`controlWindow`/`WINDOW_ID`) in case a firmware update or a different vehicle behaves differently; if you try it and it works for you, an issue or PR is very welcome.
 
 ### Lock-triggered rapid refresh — confirming it's running
 

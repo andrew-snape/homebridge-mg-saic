@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { MgSaicAccessory } from '../src/accessory.js';
+import { MgSaicAccessory } from '../src/accessory.ts';
 
 // ---------------------------------------------------------------------------
 // Minimal stub for api.hap so we can construct MgSaicAccessory without
@@ -162,10 +162,18 @@ describe('readChargingState', () => {
     expect(acc.readChargingState()).toBe(NOT_CHARGING);
   });
 
-  it('returns CHARGING when bmsChrgSts is non-zero', () => {
+  it.each([1, 3, 10, 12])('returns CHARGING for bmsChrgSts %i', (code) => {
     const { acc } = makeAccessory();
-    acc._lastCharging = { chrgMgmtData: { bmsChrgSts: 1 } };
+    acc._lastCharging = { chrgMgmtData: { bmsChrgSts: code } };
     expect(acc.readChargingState()).toBe(CHARGING);
+    expect(acc.readCharging()).toBe(true);
+  });
+
+  it.each([2, 4, 5, 7, 8, 9, 11, 13, 14])('returns NOT_CHARGING for bmsChrgSts %i', (code) => {
+    const { acc } = makeAccessory();
+    acc._lastCharging = { chrgMgmtData: { bmsChrgSts: code } };
+    expect(acc.readChargingState()).toBe(NOT_CHARGING);
+    expect(acc.readCharging()).toBe(false);
   });
 
   it('returns NOT_CHARGING when bmsChrgSts is 0', () => {
@@ -729,5 +737,182 @@ describe('lock-triggered rapid refresh sequence', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Battery level: unknown, fallback, and after a drive
+// ---------------------------------------------------------------------------
+
+describe('battery level', () => {
+  it('is unknown, not low, before anything has been read', () => {
+    const { acc } = makeAccessory();
+    expect(acc.knownSoc()).toBeNull();
+    expect(acc.readLowBattery()).toBe(BATTERY_LEVEL_NORMAL);
+    acc.pushChargingCharacteristics();
+    expect(acc.batteryService.updateCharacteristic)
+      .not.toHaveBeenCalledWith(acc.Characteristic.BatteryLevel, expect.anything());
+  });
+
+  it('prefers the charging reading and falls back to the ordinary status', () => {
+    const { acc } = makeAccessory();
+    acc._lastStatus = { basicVehicleStatus: { extendedData1: 55 } };
+    expect(acc.knownSoc()).toBe(55);
+    acc._lastCharging = { chrgMgmtData: { bmsPackSOCDsp: 543 } };
+    expect(acc.knownSoc()).toBe(54.3);
+  });
+
+  it('ignores the -128 "not available" value', () => {
+    const { acc } = makeAccessory();
+    acc._lastStatus = { basicVehicleStatus: { extendedData1: -128 } };
+    acc._lastCharging = { chrgMgmtData: { bmsPackSOCDsp: -128 } };
+    expect(acc.knownSoc()).toBeNull();
+  });
+
+  it('is read again after a drive even while the charging check is being skipped', async () => {
+    const { acc, client } = makeAccessory();
+    client.vehicleStatus.mockResolvedValue({ basicVehicleStatus: { mileage: 1000 } });
+    client.chargingStatus.mockResolvedValue({ chrgMgmtData: { ccuOnbdChrgrPlugOn: 0, bmsPackSOCDsp: 800 } });
+    await acc.refresh();
+    await acc.refresh();
+    expect(client.chargingStatus).toHaveBeenCalledTimes(1); // parked: skipped
+
+    client.vehicleStatus.mockResolvedValue({ basicVehicleStatus: { mileage: 1200 } });
+    client.chargingStatus.mockResolvedValue({ chrgMgmtData: { ccuOnbdChrgrPlugOn: 0, bmsPackSOCDsp: 700 } });
+    await acc.refresh();
+    expect(client.chargingStatus).toHaveBeenCalledTimes(2);
+    expect(acc.readSoc()).toBe(70);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Answering HomeKit before the car has finished
+// ---------------------------------------------------------------------------
+
+describe('sendControl', () => {
+  // The stub characteristics are mostly identical empty objects, so give the ones
+  // compared here something to tell them apart.
+  const setup = () => {
+    const made = makeAccessory();
+    made.acc.Characteristic.On = 'On';
+    made.acc.Characteristic.Active = { INACTIVE: 0, ACTIVE: 1, id: 'Active' };
+    return made;
+  };
+  const last = (service, characteristic) => service.updateCharacteristic.mock.calls
+    .filter(([c]) => c === characteristic).at(-1)?.[1];
+  const deferred = () => {
+    const d = {};
+    d.promise = new Promise((resolve, reject) => { d.resolve = resolve; d.reject = reject; });
+    return d;
+  };
+  const withFakeTime = (fn) => async () => {
+    vi.useFakeTimers();
+    try { await fn(); } finally { vi.useRealTimers(); }
+  };
+
+  it('answers within 3 seconds and holds the requested state until the car confirms', withFakeTime(async () => {
+    const { acc, client } = setup();
+    const car = deferred();
+    client.startClimate.mockReturnValue(car.promise);
+    const answered = vi.fn();
+    void acc.sendControl('heat', true, () => acc.setHeatActive(true)).then(answered);
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(answered).toHaveBeenCalled();
+
+    // A poll in the meantime still says off, and must not flip the tile back.
+    client.vehicleStatus.mockResolvedValue({ basicVehicleStatus: { remoteClimateStatus: 0 } });
+    client.chargingStatus.mockResolvedValue({});
+    await acc.refresh();
+    expect(last(acc.heatService, acc.Characteristic.Active)).toBe(1);
+
+    car.resolve({});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(acc.readHeatActive()).toBe(true);
+    expect(acc._pending.size).toBe(0);
+  }));
+
+  it('reports a quick refusal straight back', async () => {
+    const { acc } = setup();
+    await expect(acc.sendControl('cool', true, () => acc.setCoolActive(true))).rejects.toThrow('HapStatusError');
+    expect(last(acc.coolService, acc.Characteristic.Active)).toBe(0);
+  });
+
+  it('puts the tile back if the car refuses after HomeKit was answered', withFakeTime(async () => {
+    const { acc, client } = setup();
+    const car = deferred();
+    client.controlRearWindowHeat.mockReturnValue(car.promise);
+    const reply = acc.sendControl('rearDefrost', true, () => acc.setRearDefrost(true));
+    await vi.advanceTimersByTimeAsync(3_000);
+    await reply;
+    car.reject(new Error('Vehicle not locked'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(last(acc.rearDefrostService, 'On')).toBe(false);
+  }));
+
+  it('lets a newer tap on the same tile win', withFakeTime(async () => {
+    const { acc, client } = setup();
+    const on = deferred();
+    const off = deferred();
+    client.controlRearWindowHeat.mockReturnValueOnce(on.promise).mockReturnValueOnce(off.promise);
+    void acc.sendControl('rearDefrost', true, () => acc.setRearDefrost(true));
+    void acc.sendControl('rearDefrost', false, () => acc.setRearDefrost(false));
+    on.resolve({});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(acc.shownOn('rearDefrost', acc.readRearDefrost())).toBe(false);
+    off.resolve({});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(last(acc.rearDefrostService, 'On')).toBe(false);
+  }));
+
+  it('ignores a status reading that began before the car accepted a command', async () => {
+    const { acc, client } = setup();
+    const poll = deferred();
+    client.vehicleStatus.mockReturnValue(poll.promise);
+    client.chargingStatus.mockResolvedValue({});
+    client.lockVehicle.mockResolvedValue({});
+    const refreshing = acc.refresh();
+    await acc.sendControl('lock', SECURED, () => acc.setLockTarget(SECURED));
+    poll.resolve({ basicVehicleStatus: { lockStatus: 0 } });
+    await refreshing;
+    expect(acc.readLockState()).toBe(SECURED);
+  });
+
+  it('keeps the first seat on when the second is tapped before the car replies', async () => {
+    const { acc, client } = setup();
+    client.controlHeatedSeats.mockResolvedValue({});
+    const first = acc.sendControl('leftSeat', true, () => acc.setSeatHeat('left', true));
+    const second = acc.sendControl('rightSeat', true, () => acc.setSeatHeat('right', true));
+    await Promise.all([first, second]);
+    expect(client.controlHeatedSeats).toHaveBeenLastCalledWith('TESTVIN123', { leftLevel: 3, rightLevel: 3 });
+  });
+
+  it('sends the new temperature if the slider moved while the heat was starting', async () => {
+    const { acc, client } = setup();
+    const car = deferred();
+    client.startClimate.mockReturnValueOnce(car.promise).mockResolvedValue({});
+    const starting = acc.sendControl('heat', true, () => acc.setHeatActive(true));
+    await acc.sendControl('heatTemp', 25, () => acc.setHeatTemperature(25));
+    car.resolve({});
+    await starting;
+    expect(client.startClimate.mock.calls.map(([, idx]) => idx)).toEqual([8, 11]);
+  });
+});
+
+describe('lock tile', () => {
+  it('updates both the current and the target state when the car is locked with the key', () => {
+    const { acc } = makeAccessory();
+    acc._lastStatus = { basicVehicleStatus: { lockStatus: 1 } };
+    acc.pushStatusCharacteristics();
+    const { updateCharacteristic } = acc.lockService;
+    const pushed = updateCharacteristic.mock.calls.map(([c, v]) => [c === acc.Characteristic.LockTargetState, v]);
+    expect(pushed).toEqual([[false, SECURED], [true, SECURED]]);
+  });
+
+  it('keeps the rest of the status when the lock reply is only partial', async () => {
+    const { acc, client } = makeAccessory();
+    acc._lastStatus = { basicVehicleStatus: { lockStatus: 0, driverDoor: 1 } };
+    client.lockVehicle.mockResolvedValue({ basicVehicleStatus: { lockStatus: 1 } });
+    await acc.setLockTarget(SECURED);
+    expect(acc.basicStatus()).toEqual({ lockStatus: 1, driverDoor: 1 });
   });
 });

@@ -85,12 +85,32 @@ export class MgSaicPlatform {
     this.accessories.push(accessory);
   }
 
-  async didFinishLaunching(): Promise<void> {
-    try {
-      await this.client.login(this.config['username'] as string, this.password);
-      this.log.info('Logged in to the SAIC gateway.');
-    } catch (err) {
-      this.log.warn(`Login failed, will retry on next poll: ${(err as Error).message}`);
+  /**
+   * Keeps trying until the car is found. After a power cut Homebridge is often up before the
+   * internet is, and giving up here used to leave the plugin dead until the next restart.
+   */
+  async didFinishLaunching(attempt = 0): Promise<void> {
+    const result = await this.start();
+    if (result === 'started') return;
+    // Only a network failure is retried quickly. If SAIC itself said no, repeating the login
+    // risks having the account paused, so wait the full poll interval.
+    const quick = [60_000, 300_000][attempt];
+    const delay = result === 'offline' && quick ? Math.min(quick, this.pollIntervalMs) : this.pollIntervalMs;
+    this.log.info(`Will try to find the car again in ${Math.round(delay / 60_000)} min.`);
+    setTimeout(() => void this.didFinishLaunching(attempt + 1), delay);
+  }
+
+  private async start(): Promise<'started' | 'offline' | 'refused'> {
+    const failure = (err: unknown): 'offline' | 'refused' => (err instanceof SaicError ? 'refused' : 'offline');
+    if (!this.client.isLoggedIn) {
+      try {
+        await this.client.login(this.config['username'] as string, this.password);
+        this.log.info('Logged in to the SAIC gateway.');
+      } catch (err) {
+        this.log.warn(`Login failed: ${(err as Error).message}`);
+        // With a VIN set the car is already known, and polling logs in again by itself.
+        if (!this.configuredVin) return failure(err);
+      }
     }
 
     type VehicleListEntry = { vin: string; series?: string; modelName?: string; brandName?: string };
@@ -103,14 +123,14 @@ export class MgSaicPlatform {
       };
       vehicles = list.vinList ?? list.vehicles ?? [];
     } catch (err) {
-      this.log.warn(`Could not fetch vehicle list, will retry on next poll: ${(err as Error).message}`);
-      if (!vin) return;
+      this.log.warn(`Could not fetch vehicle list: ${(err as Error).message}`);
+      if (!vin) return failure(err);
     }
 
     if (!vin) {
       if (vehicles.length === 0) {
         this.log.warn('No vehicles returned by the account.');
-        return;
+        return 'refused';
       }
       if (vehicles.length > 1) {
         this.log.warn(
@@ -134,6 +154,7 @@ export class MgSaicPlatform {
 
     this.registerAccessory(vin);
     this.startPolling();
+    return 'started';
   }
 
   registerAccessory(vin: string): void {

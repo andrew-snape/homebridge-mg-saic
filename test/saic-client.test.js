@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { SaicClient, SaicError } from '../src/saic-client.js';
+import { SaicClient, SaicError } from '../src/saic-client.ts';
 
 // ---------------------------------------------------------------------------
 // Helpers

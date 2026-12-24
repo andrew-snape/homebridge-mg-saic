@@ -10,7 +10,7 @@
  *   bootStatus / bonnetStatus         0 = closed, non-zero = open
  *   remoteClimateStatus               0 = off, 2 = heat, 3 = cool, 4 = fan only
  *   bmsPackSOCDsp                     tenths of a percent (680 -> 68.0%)
- *   bmsChrgSts                        0 = not charging, non-zero = charging
+ *   bmsChrgSts                        1, 3, 10, 12 = charging, anything else = not (see CHARGING_CODES)
  *   ccuOnbdChrgrPlugOn                0 = unplugged, 1 = plugged in
  *
  * Tyre pressure, odometer and trip data are deliberately left out, per the
@@ -100,6 +100,17 @@ const DOOR_FIELDS: [string, string][] = [
   ['Bonnet',           'bonnetStatus'],
 ];
 
+// bmsChrgSts values that mean power is actually going into the battery. The others are not
+// charging: 0 unplugged, 2 finished, 4 fault, 5 connecting, 7 plugged in, 8 stopped,
+// 9 scheduled, 11/13/14 vehicle-to-load. Same set as mg-saic-client's own is-charging test.
+const CHARGING_CODES = new Set([1, 3, 10, 12]);
+
+// How long a HomeKit write waits for the car before answering. HAP-NodeJS warns at 3s and
+// reports "No Response" at 9s, while a real command takes around 16s.
+const HOMEKIT_REPLY_MS = 2_500;
+
+type ControlKey = 'lock' | 'heat' | 'cool' | 'heatTemp' | 'coolTemp' | 'leftSeat' | 'rightSeat' | 'rearDefrost' | 'frontDefrost';
+
 export interface AccessoryOpts {
   vin: string;
   log: { info(m: string): void; warn(m: string): void; debug(m: string): void };
@@ -167,6 +178,15 @@ export class MgSaicAccessory {
   // starts, mirroring mg-saic-ha's post-shutdown refresh sequence: 1, 3, 7, 15, 25
   // minutes cumulative. Exits early as soon as a plug-in is seen.
   private static readonly LOCK_REFRESH_SEQUENCE_MS = [60_000, 120_000, 240_000, 480_000, 600_000];
+  // Odometer at the last successful charging reading. If it has moved, the car has been
+  // driven and the battery level is out of date, whatever the skip streak says.
+  private _mileageAtCharging?: number;
+  // What HomeKit has asked for but the car hasn't confirmed yet, so a poll in the meantime
+  // doesn't flip the tile back. The id lets a newer request replace an older one.
+  private _pending = new Map<ControlKey, { value: unknown; id: number }>();
+  private _requestId = 0;
+  // Counts commands the car accepted, so a poll that began before one can be ignored.
+  private _commandsAccepted = 0;
   // Stable cache for the last known-good temperature values; named explicitly
   // to avoid hidden-class churn from dynamic property assignment.
   private _lastInteriorTemperature: number | null = null;
@@ -253,15 +273,13 @@ export class MgSaicAccessory {
       ?? this.accessory.addService(this.Service.Battery);
 
     this.batteryService.getCharacteristic(this.Characteristic.BatteryLevel)
-      .onGet(() => this.readSoc());
+      .onGet(() => this.knownSoc() ?? this.lastShownSoc());
 
     this.batteryService.getCharacteristic(this.Characteristic.ChargingState)
       .onGet(() => this.readChargingState());
 
     this.batteryService.getCharacteristic(this.Characteristic.StatusLowBattery)
-      .onGet(() => (this.readSoc() <= 20
-        ? this.Characteristic.StatusLowBattery.BATTERY_LEVEL_LOW
-        : this.Characteristic.StatusLowBattery.BATTERY_LEVEL_NORMAL));
+      .onGet(() => this.readLowBattery());
   }
 
   setupLockService(): void {
@@ -272,10 +290,8 @@ export class MgSaicAccessory {
       .onGet(() => this.readLockState());
 
     this.lockService.getCharacteristic(this.Characteristic.LockTargetState)
-      .onGet(() => (this.readLockState() === this.Characteristic.LockCurrentState.SECURED
-        ? this.Characteristic.LockTargetState.SECURED
-        : this.Characteristic.LockTargetState.UNSECURED))
-      .onSet((value) => this.setLockTarget(value as CharacteristicValue));
+      .onGet(() => this.shownLockTarget())
+      .onSet((value) => this.sendControl('lock', value, () => this.setLockTarget(value)));
   }
 
   setupOutletService(): void {
@@ -296,10 +312,11 @@ export class MgSaicAccessory {
       ?? this.accessory.addService(this.Service.HeaterCooler, 'Cabin Heat', 'preconditionHeat');
 
     this.heatService.getCharacteristic(this.Characteristic.Active)
-      .onGet(() => (this.readHeatActive()
-        ? this.Characteristic.Active.ACTIVE
-        : this.Characteristic.Active.INACTIVE))
-      .onSet((value) => this.setHeatActive(value === this.Characteristic.Active.ACTIVE));
+      .onGet(() => this.shownActive('heat', this.readHeatActive()))
+      .onSet((value) => {
+        const on = value === this.Characteristic.Active.ACTIVE;
+        return this.sendControl('heat', on, () => this.setHeatActive(on));
+      });
 
     this.heatService.getCharacteristic(this.Characteristic.CurrentHeaterCoolerState)
       .onGet(() => (this.readHeatActive()
@@ -319,7 +336,7 @@ export class MgSaicAccessory {
     this.heatService.getCharacteristic(this.Characteristic.HeatingThresholdTemperature)
       .setProps({ minValue: 17, maxValue: 33, minStep: 1 })
       .onGet(() => this._heatTargetTemp)
-      .onSet((value) => this.setHeatTemperature(value as number));
+      .onSet((value) => this.sendControl('heatTemp', value, () => this.setHeatTemperature(value as number)));
 
     // "Cabin Cool" — locked to TargetHeaterCoolerState.COOL. Turning Active on
     // is disabled; see setCoolActive and TESTING.md for why.
@@ -327,10 +344,11 @@ export class MgSaicAccessory {
       ?? this.accessory.addService(this.Service.HeaterCooler, 'Cabin Cool', 'preconditionCool');
 
     this.coolService.getCharacteristic(this.Characteristic.Active)
-      .onGet(() => (this.readCoolActive()
-        ? this.Characteristic.Active.ACTIVE
-        : this.Characteristic.Active.INACTIVE))
-      .onSet((value) => this.setCoolActive(value === this.Characteristic.Active.ACTIVE));
+      .onGet(() => this.shownActive('cool', this.readCoolActive()))
+      .onSet((value) => {
+        const on = value === this.Characteristic.Active.ACTIVE;
+        return this.sendControl('cool', on, () => this.setCoolActive(on));
+      });
 
     this.coolService.getCharacteristic(this.Characteristic.CurrentHeaterCoolerState)
       .onGet(() => (this.readCoolActive()
@@ -349,7 +367,7 @@ export class MgSaicAccessory {
     this.coolService.getCharacteristic(this.Characteristic.CoolingThresholdTemperature)
       .setProps({ minValue: 17, maxValue: 33, minStep: 1 })
       .onGet(() => this._coolTargetTemp)
-      .onSet((value) => this.setCoolTemperature(value as number));
+      .onSet((value) => this.sendControl('coolTemp', value, () => this.setCoolTemperature(value as number)));
   }
 
   setupContactSensors(): void {
@@ -385,30 +403,30 @@ export class MgSaicAccessory {
     this.leftSeatHeatService = this.accessory.getService('Left seat heat')
       ?? this.accessory.addService(this.Service.Switch, 'Left seat heat', 'leftSeatHeat');
     this.leftSeatHeatService.getCharacteristic(this.Characteristic.On)
-      .onGet(() => this.readSeatHeat('frontLeftSeatHeatLevel'))
-      .onSet((value) => this.setSeatHeat('left', value as boolean));
+      .onGet(() => this.shownOn('leftSeat', this.readSeatHeat('frontLeftSeatHeatLevel')))
+      .onSet((value) => this.sendControl('leftSeat', value, () => this.setSeatHeat('left', value as boolean)));
 
     this.rightSeatHeatService = this.accessory.getService('Right seat heat')
       ?? this.accessory.addService(this.Service.Switch, 'Right seat heat', 'rightSeatHeat');
     this.rightSeatHeatService.getCharacteristic(this.Characteristic.On)
-      .onGet(() => this.readSeatHeat('frontRightSeatHeatLevel'))
-      .onSet((value) => this.setSeatHeat('right', value as boolean));
+      .onGet(() => this.shownOn('rightSeat', this.readSeatHeat('frontRightSeatHeatLevel')))
+      .onSet((value) => this.sendControl('rightSeat', value, () => this.setSeatHeat('right', value as boolean)));
   }
 
   setupRearDefrostSwitch(): void {
     this.rearDefrostService = this.accessory.getService('Rear window defrost')
       ?? this.accessory.addService(this.Service.Switch, 'Rear window defrost', 'rearDefrost');
     this.rearDefrostService.getCharacteristic(this.Characteristic.On)
-      .onGet(() => Boolean(this.basicStatus()?.['rmtHtdRrWndSt']))
-      .onSet((value) => this.setRearDefrost(value as boolean));
+      .onGet(() => this.shownOn('rearDefrost', this.readRearDefrost()))
+      .onSet((value) => this.sendControl('rearDefrost', value, () => this.setRearDefrost(value as boolean)));
   }
 
   setupFrontDefrostSwitch(): void {
     this.frontDefrostService = this.accessory.getService('Front window defrost')
       ?? this.accessory.addService(this.Service.Switch, 'Front window defrost', 'frontDefrost');
     this.frontDefrostService.getCharacteristic(this.Characteristic.On)
-      .onGet(() => this._frontDefrostActive)
-      .onSet((value) => this.setFrontDefrost(value as boolean));
+      .onGet(() => this.shownOn('frontDefrost', this._frontDefrostActive))
+      .onSet((value) => this.sendControl('frontDefrost', value, () => this.setFrontDefrost(value as boolean)));
   }
 
   // ------------------------------------------------------------- data reads
@@ -421,15 +439,38 @@ export class MgSaicAccessory {
     return (this._lastCharging as { chrgMgmtData?: ChrgMgmtData } | null)?.chrgMgmtData;
   }
 
+  /**
+   * Battery level, or null when nothing has reported one yet. Falls back to the whole-percent
+   * copy in the ordinary status (extendedData1, per mg-saic-ha's battery-electric handling;
+   * not yet seen in a capture from this project's own car) if there's no charging reading.
+   */
+  knownSoc(): number | null {
+    const soc = this.chrgMgmtData()?.['bmsPackSOCDsp'];
+    if (typeof soc === 'number' && soc !== -128) return Math.max(0, Math.min(100, soc / 10));
+    const basic = this.basicStatus()?.['extendedData1'];
+    return typeof basic === 'number' && basic > 0 && basic <= 100 ? basic : null;
+  }
+
   readSoc(): number {
-    const soc = this.chrgMgmtData()?.['bmsPackSOCDsp'] as number | undefined;
-    if (soc === undefined || soc === null) return 0;
-    return Math.max(0, Math.min(100, soc / 10));
+    return this.knownSoc() ?? 0;
+  }
+
+  /** The level HomeKit showed last, which Homebridge restores from its cache after a restart. */
+  private lastShownSoc(): number {
+    const value = this.batteryService.getCharacteristic(this.Characteristic.BatteryLevel).value;
+    return typeof value === 'number' ? value : 0;
+  }
+
+  /** An unknown level is not a low one. */
+  readLowBattery(): CharacteristicValue {
+    const soc = this.knownSoc();
+    return soc !== null && soc <= 20
+      ? this.Characteristic.StatusLowBattery.BATTERY_LEVEL_LOW
+      : this.Characteristic.StatusLowBattery.BATTERY_LEVEL_NORMAL;
   }
 
   readChargingState(): CharacteristicValue {
-    const charging = this.chrgMgmtData()?.['bmsChrgSts'];
-    return charging
+    return this.readCharging()
       ? this.Characteristic.ChargingState.CHARGING
       : this.Characteristic.ChargingState.NOT_CHARGING;
   }
@@ -439,7 +480,7 @@ export class MgSaicAccessory {
   }
 
   readCharging(): boolean {
-    return Boolean(this.chrgMgmtData()?.['bmsChrgSts']);
+    return CHARGING_CODES.has(this.chrgMgmtData()?.['bmsChrgSts'] as number);
   }
 
   readLockState(): CharacteristicValue {
@@ -506,6 +547,60 @@ export class MgSaicAccessory {
     return Boolean(this.basicStatus()?.[field]);
   }
 
+  readRearDefrost(): boolean {
+    return Boolean(this.basicStatus()?.['rmtHtdRrWndSt']);
+  }
+
+  // -------------------------------------------------------- answering HomeKit
+
+  /**
+   * Runs a HomeKit write without keeping HomeKit waiting for the car. A quick failure is still
+   * reported straight back. Anything slower is answered as accepted and finishes in the
+   * background, after which the tile is set to what really happened. Rejects only if the
+   * command fails before the reply is sent; the commands log their own failures.
+   */
+  async sendControl(key: ControlKey, value: unknown, command: () => Promise<void>): Promise<void> {
+    const id = ++this._requestId;
+    this._pending.set(key, { value, id });
+
+    const finished = command()
+      // Moving a slider doesn't change anything a status reading reports.
+      .then(() => { if (key !== 'heatTemp' && key !== 'coolTemp') this._commandsAccepted++; })
+      .finally(() => {
+        // A newer tap on the same tile owns it now.
+        if (this._pending.get(key)?.id !== id) return;
+        this._pending.delete(key);
+        this.pushControlCharacteristics();
+      });
+
+    let timer: NodeJS.Timeout | undefined;
+    const replyDue = new Promise<void>((resolve) => { timer = setTimeout(resolve, HOMEKIT_REPLY_MS); });
+    try {
+      await Promise.race([finished, replyDue]);
+    } finally {
+      clearTimeout(timer);
+      // If the reply has gone, nobody is left to receive a later rejection.
+      finished.catch(() => {});
+    }
+  }
+
+  private shownOn(key: ControlKey, actual: boolean): boolean {
+    const pending = this._pending.get(key);
+    return pending ? Boolean(pending.value) : actual;
+  }
+
+  private shownActive(key: 'heat' | 'cool', actual: boolean): CharacteristicValue {
+    return this.shownOn(key, actual) ? this.Characteristic.Active.ACTIVE : this.Characteristic.Active.INACTIVE;
+  }
+
+  private shownLockTarget(): CharacteristicValue {
+    const pending = this._pending.get('lock');
+    if (pending) return pending.value as CharacteristicValue;
+    return this.readLockState() === this.Characteristic.LockCurrentState.SECURED
+      ? this.Characteristic.LockTargetState.SECURED
+      : this.Characteristic.LockTargetState.UNSECURED;
+  }
+
   // --------------------------------------------------------------- lock write
 
   /**
@@ -528,9 +623,9 @@ export class MgSaicAccessory {
       const freshStatus = (result as StatusData | undefined)?.['basicVehicleStatus'] as BasicStatus | undefined;
       this._lastStatus = {
         ...this._lastStatus,
-        basicVehicleStatus: freshStatus ?? {
+        basicVehicleStatus: {
           ...this.basicStatus(),
-          lockStatus: wantLocked ? 1 : 0,
+          ...(freshStatus ?? { lockStatus: wantLocked ? 1 : 0 }),
         },
       };
       this.lockService.updateCharacteristic(this.Characteristic.LockCurrentState, this.readLockState());
@@ -554,7 +649,8 @@ export class MgSaicAccessory {
    */
   async setSeatHeat(side: 'left' | 'right', value: boolean): Promise<void> {
     const otherField = side === 'left' ? 'frontRightSeatHeatLevel' : 'frontLeftSeatHeatLevel';
-    const otherOn    = Boolean(this.basicStatus()?.[otherField]);
+    // Counts a tap on the other seat that's still on its way to the car.
+    const otherOn    = this.shownOn(side === 'left' ? 'rightSeat' : 'leftSeat', this.readSeatHeat(otherField));
     const leftLevel  = side === 'left'  ? (value ? 3 : 0) : (otherOn ? 3 : 0);
     const rightLevel = side === 'right' ? (value ? 3 : 0) : (otherOn ? 3 : 0);
     this.log.info(`Setting seat heat via HomeKit: left=${leftLevel ? 'on' : 'off'} right=${rightLevel ? 'on' : 'off'}`);
@@ -585,9 +681,10 @@ export class MgSaicAccessory {
    */
   async setHeatActive(value: boolean): Promise<void> {
     this.log.info(`${value ? 'Starting' : 'Stopping'} cabin heat pre-conditioning via HomeKit...`);
+    const sentTemp = this._heatTargetTemp;
     try {
       if (value) {
-        const idx = 3 + Math.round(this._heatTargetTemp - 17);
+        const idx = 3 + Math.round(sentTemp - 17);
         await this.client.startClimate(this.vin, idx, false);
       } else {
         await this.client.stopClimate(this.vin);
@@ -605,6 +702,11 @@ export class MgSaicAccessory {
     } catch (err) {
       this.log.warn(`Cabin heat command failed: ${(err as Error).message}`);
       throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    }
+    // The slider moved while the car was still starting, unless it has been turned off since.
+    // A failure here is logged by setHeatTemperature; the heat itself is on.
+    if (value && this._heatTargetTemp !== sentTemp && this.shownOn('heat', true)) {
+      await this.setHeatTemperature(this._heatTargetTemp).catch(() => {});
     }
   }
 
@@ -735,10 +837,25 @@ export class MgSaicAccessory {
     const lastKnownUnplugged = this.chrgMgmtData()?.['ccuOnbdChrgrPlugOn'] === 0;
     const skipCharging = lastKnownUnplugged && this._chargingSkipStreak < MgSaicAccessory.CHARGING_RECHECK_CYCLES;
 
-    const [statusResult, chargingResult] = await Promise.allSettled([
+    const commandsBefore = this._commandsAccepted;
+
+    const [statusResult, firstChargingResult] = await Promise.allSettled([
       this.client.vehicleStatus(this.vin),
       skipCharging ? Promise.resolve(null) : this.client.chargingStatus(this.vin),
     ]);
+    let chargingResult = firstChargingResult;
+    let chargingSkipped = skipCharging;
+
+    const mileage = statusResult.status === 'fulfilled'
+      ? (statusResult.value as { basicVehicleStatus?: BasicStatus } | null)?.basicVehicleStatus?.['mileage']
+      : undefined;
+    const drivenTo = typeof mileage === 'number' && mileage > 0 ? mileage : undefined;
+    if (skipCharging && drivenTo !== undefined
+      && this._mileageAtCharging !== undefined && drivenTo !== this._mileageAtCharging) {
+      this.log.debug('The car has been driven since the last battery reading: checking it again.');
+      chargingSkipped = false;
+      [chargingResult] = await Promise.allSettled([this.client.chargingStatus(this.vin)]);
+    }
 
     // Re-throw auth errors so the platform can clear the token and re-login.
     // Check both results; if either is an auth error, surface it.
@@ -749,7 +866,10 @@ export class MgSaicAccessory {
       }
     }
 
-    if (statusResult.status === 'fulfilled') {
+    if (statusResult.status === 'fulfilled' && this._commandsAccepted !== commandsBefore) {
+      // This reading may predate the command, and would undo what the car just confirmed.
+      this.log.debug('A command finished during this refresh: ignoring its possibly older status.');
+    } else if (statusResult.status === 'fulfilled') {
       this._lastStatus = statusResult.value as StatusData;
       this.detectLockEngaged();
       this.pushStatusCharacteristics();
@@ -757,12 +877,13 @@ export class MgSaicAccessory {
       this.log.warn(`Status refresh failed: ${(statusResult.reason as Error).message}`);
     }
 
-    if (skipCharging) {
+    if (chargingSkipped) {
       this._chargingSkipStreak++;
       this.log.debug('Skipping charging refresh: charger was last seen unplugged.');
     } else if (chargingResult.status === 'fulfilled') {
       this._chargingSkipStreak = 0;
       this._lastCharging = chargingResult.value as ChargingData;
+      if (drivenTo !== undefined) this._mileageAtCharging = drivenTo;
       this.pushChargingCharacteristics();
     } else {
       this._chargingSkipStreak = 0;
@@ -822,28 +943,53 @@ export class MgSaicAccessory {
     this.scheduleLockRefreshStep(step + 1);
   }
 
-  pushStatusCharacteristics(): void {
-    this.lockService.updateCharacteristic(this.Characteristic.LockCurrentState, this.readLockState());
-    if (this.enablePreconditioning && this.heatService && this.coolService) {
-      const interiorTemp = this.readInteriorTempForClimate();
-      this.heatService.updateCharacteristic(
-        this.Characteristic.Active,
-        this.readHeatActive() ? this.Characteristic.Active.ACTIVE : this.Characteristic.Active.INACTIVE,
-      );
-      this.heatService.updateCharacteristic(
-        this.Characteristic.CurrentHeaterCoolerState,
-        this.readHeatActive() ? this.Characteristic.CurrentHeaterCoolerState.HEATING : this.Characteristic.CurrentHeaterCoolerState.INACTIVE,
-      );
-      this.heatService.updateCharacteristic(this.Characteristic.CurrentTemperature, interiorTemp);
+  /** The tiles HomeKit can change, showing any request still on its way to the car. */
+  private pushControlCharacteristics(): void {
+    // Without this, locking with the key leaves the Home app on "Unlocking..." because
+    // the state it's aiming for still says unlocked.
+    if (this._pending.has('lock') || this.basicStatus()?.['lockStatus'] !== undefined) {
+      this.lockService.updateCharacteristic(this.Characteristic.LockTargetState, this.shownLockTarget());
+    }
+    this.heatService?.updateCharacteristic(this.Characteristic.Active, this.shownActive('heat', this.readHeatActive()));
+    this.heatService?.updateCharacteristic(
+      this.Characteristic.CurrentHeaterCoolerState,
+      this.readHeatActive() ? this.Characteristic.CurrentHeaterCoolerState.HEATING : this.Characteristic.CurrentHeaterCoolerState.INACTIVE,
+    );
+    this.coolService?.updateCharacteristic(this.Characteristic.Active, this.shownActive('cool', this.readCoolActive()));
+    this.coolService?.updateCharacteristic(
+      this.Characteristic.CurrentHeaterCoolerState,
+      this.readCoolActive() ? this.Characteristic.CurrentHeaterCoolerState.COOLING : this.Characteristic.CurrentHeaterCoolerState.INACTIVE,
+    );
+    this.leftSeatHeatService?.updateCharacteristic(
+      this.Characteristic.On, this.shownOn('leftSeat', this.readSeatHeat('frontLeftSeatHeatLevel')),
+    );
+    this.rightSeatHeatService?.updateCharacteristic(
+      this.Characteristic.On, this.shownOn('rightSeat', this.readSeatHeat('frontRightSeatHeatLevel')),
+    );
+    this.rearDefrostService?.updateCharacteristic(
+      this.Characteristic.On, this.shownOn('rearDefrost', this.readRearDefrost()),
+    );
+    this.frontDefrostService?.updateCharacteristic(
+      this.Characteristic.On, this.shownOn('frontDefrost', this._frontDefrostActive),
+    );
+  }
 
-      this.coolService.updateCharacteristic(
-        this.Characteristic.Active,
-        this.readCoolActive() ? this.Characteristic.Active.ACTIVE : this.Characteristic.Active.INACTIVE,
-      );
-      this.coolService.updateCharacteristic(
-        this.Characteristic.CurrentHeaterCoolerState,
-        this.readCoolActive() ? this.Characteristic.CurrentHeaterCoolerState.COOLING : this.Characteristic.CurrentHeaterCoolerState.INACTIVE,
-      );
+  private pushBatteryLevel(): void {
+    const soc = this.knownSoc();
+    if (soc === null) return;
+    this.batteryService.updateCharacteristic(this.Characteristic.BatteryLevel, soc);
+    this.batteryService.updateCharacteristic(this.Characteristic.StatusLowBattery, this.readLowBattery());
+  }
+
+  pushStatusCharacteristics(): void {
+    if (this.basicStatus()?.['lockStatus'] !== undefined) {
+      this.lockService.updateCharacteristic(this.Characteristic.LockCurrentState, this.readLockState());
+    }
+    this.pushControlCharacteristics();
+    this.pushBatteryLevel();
+    if (this.heatService && this.coolService) {
+      const interiorTemp = this.readInteriorTempForClimate();
+      this.heatService.updateCharacteristic(this.Characteristic.CurrentTemperature, interiorTemp);
       this.coolService.updateCharacteristic(this.Characteristic.CurrentTemperature, interiorTemp);
     }
     if (this.enableDoorSensors && this.contactServices) {
@@ -867,30 +1013,11 @@ export class MgSaicAccessory {
         this.Characteristic.StatusFault, this.readTemperatureFault('exteriorTemperature'),
       );
     }
-    if (this.enableHeatedSeats && this.leftSeatHeatService && this.rightSeatHeatService) {
-      this.leftSeatHeatService.updateCharacteristic(this.Characteristic.On, this.readSeatHeat('frontLeftSeatHeatLevel'));
-      this.rightSeatHeatService.updateCharacteristic(this.Characteristic.On, this.readSeatHeat('frontRightSeatHeatLevel'));
-    }
-    if (this.enableRearDefrost && this.rearDefrostService) {
-      this.rearDefrostService.updateCharacteristic(
-        this.Characteristic.On, Boolean(this.basicStatus()?.['rmtHtdRrWndSt']),
-      );
-    }
-    if (this.enableFrontDefrost && this.frontDefrostService) {
-      this.frontDefrostService.updateCharacteristic(this.Characteristic.On, this._frontDefrostActive);
-    }
   }
 
   pushChargingCharacteristics(): void {
-    const soc = this.readSoc();
-    this.batteryService.updateCharacteristic(this.Characteristic.BatteryLevel, soc);
+    this.pushBatteryLevel();
     this.batteryService.updateCharacteristic(this.Characteristic.ChargingState, this.readChargingState());
-    this.batteryService.updateCharacteristic(
-      this.Characteristic.StatusLowBattery,
-      soc <= 20
-        ? this.Characteristic.StatusLowBattery.BATTERY_LEVEL_LOW
-        : this.Characteristic.StatusLowBattery.BATTERY_LEVEL_NORMAL,
-    );
     this.outletService.updateCharacteristic(this.Characteristic.On, this.readPluggedIn());
     this.outletService.updateCharacteristic(this.Characteristic.OutletInUse, this.readCharging());
   }
