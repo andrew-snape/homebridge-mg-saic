@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here. This project doesn't yet follow strict semantic versioning guarantees while it's pre-1.0, breaking config changes are called out explicitly below when they happen.
 
-## Unreleased
+## 0.9.12
 
 - **Fixed: the plugin could stay dead after a power cut.** If the internet wasn't up when Homebridge started and no `vin` was configured, it gave up until the next restart. It now tries again after 1 minute, then 5, then at the poll interval. If SAIC itself refuses the login, it waits the full poll interval.
 - **Fixed: the lock tile could stick on "Locking..." or "Unlocking..."** after using the key or the iSmart app. The target state is now updated along with the current state.
