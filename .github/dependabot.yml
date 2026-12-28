@@ -1,0 +1,13 @@
+# One grouped pull request a month for all GitHub Actions updates.
+# The "ci" prefix keeps these updates from triggering a release.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        patterns: ["*"]
